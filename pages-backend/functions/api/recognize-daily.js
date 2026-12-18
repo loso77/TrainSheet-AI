@@ -28,7 +28,19 @@ export async function onRequestPost({request,env}) {
       return sheet;
     }catch{throw publicError('未读到完整日检表，请检查照片是否清晰、完整',422)}
   }
-  const [sheet,review]=await Promise.all([read('doubao'),smart?read('qwen').catch(()=>null):null]);
+  const [primary,secondary]=await Promise.allSettled(smart?[read('doubao'),read('qwen')]:[read('doubao')]);
+  if(primary.status==='rejected'&&!smart){
+    if(primary.reason?.status===429)throw publicError('豆包限流或额度受限，本次未计次数。请稍后重试，或选择智能识别使用千问备用结果。',429);
+    throw primary.reason;
+  }
+  if(primary.status==='rejected'&&secondary.status==='rejected'){
+    const limited=primary.reason?.status===429&&secondary.reason?.status===429;
+    throw publicError(limited?'豆包和千问均限流或额度受限，本次未计次数。请稍后重试或手动录入。':'豆包和千问均未返回可用结果，本次未计次数。请检查照片或稍后重试。',limited?429:502);
+  }
+  const fallback=primary.status==='rejected';
+  const sheet=fallback?secondary.value:primary.value;
+  const review=fallback?null:secondary?.value??null;
+  if(fallback)sheet.warnings.unshift('豆包未返回可用结果，仅使用千问识别，未经双模型复核，请对照原图确认。');
   await consumeDaily(env.DB,p.sub,dl,gl);
-  return json({sheet,review});
+  return json({sheet,review,provider:fallback?'qwen':'doubao'});
 }
