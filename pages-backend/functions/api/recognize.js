@@ -143,7 +143,7 @@ async function withTimeout(promiseFactory, ms) {
   }
 }
 
-function cleanJsonText(text) {
+export function cleanJsonText(text) {
   return String(text || '').trim().replace(/^```json\s*/i, '').replace(/^```\s*/, '').replace(/```\s*$/, '').trim();
 }
 
@@ -290,7 +290,7 @@ async function callDoubao({ env, prompt, image, timeoutMs, debugTextOnly = false
   return { text: modelText, provider: 'doubao', model };
 }
 
-async function callModel(args) {
+export async function callModel(args) {
   const provider = getProvider(args.env, args.provider);
   if (provider === 'qwen') return await callQwen(args);
   if (provider === 'doubao') return await callDoubao(args);
@@ -496,3 +496,4 @@ export async function debugModel(request, env) {
     token_ok: !!p?.sub
   });
 }
+
