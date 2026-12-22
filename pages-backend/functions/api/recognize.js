@@ -176,7 +176,7 @@ function visionContent(prompt, image, regions) {
   return content;
 }
 
-async function callQwen({ env, prompt, image, regions, timeoutMs, debugTextOnly = false }) {
+async function callQwen({ env, prompt, image, regions, timeoutMs, daily = false, debugTextOnly = false }) {
   if (!env.QWEN_API_KEY) throw publicError('千问尚未配置：缺少 QWEN_API_KEY。', 503);
   const model = env.QWEN_MODEL || 'qwen3.7-plus';
   const url = qwenEndpoint(env.QWEN_API_BASE_URL);
@@ -191,7 +191,7 @@ async function callQwen({ env, prompt, image, regions, timeoutMs, debugTextOnly 
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 2048,
+      max_tokens: daily ? 4096 : 2048,
       enable_thinking: false,
       response_format: { type: 'json_object' },
       messages: [{ role: 'user', content }]
@@ -203,6 +203,7 @@ async function callQwen({ env, prompt, image, regions, timeoutMs, debugTextOnly 
   try { data = JSON.parse(rawText); } catch {}
 
   if (!r.ok) {
+    if (daily && [400,413,422].includes(r.status)) throw publicError('模型拒绝图片请求', 422);
     const detail = data?.error?.message || data?.message || rawText || `HTTP ${r.status}`;
     if (r.status === 401 || r.status === 403) throw publicError('千问 API Key 无效或无权调用该模型，本次未计次数。', 502);
     if (r.status === 429) throw publicError('千问请求过于频繁或额度受限，本次未计次数。', 429);
@@ -211,6 +212,7 @@ async function callQwen({ env, prompt, image, regions, timeoutMs, debugTextOnly 
     throw publicError('千问接口错误：' + String(detail).slice(0, 350) + '；本次未计次数。', 502);
   }
 
+  if (daily && data?.choices?.[0]?.finish_reason === 'length') throw publicError('识别输出被截断', 422);
   let modelText = data?.choices?.[0]?.message?.content;
   if (Array.isArray(modelText)) modelText = modelText.map(x => typeof x === 'string' ? x : (x?.text || '')).join('');
   if (typeof modelText !== 'string') modelText = data?.output_text || data?.text;
@@ -261,7 +263,7 @@ async function callOpenAICompatible({ env, prompt, image, regions, timeoutMs, de
   return { text: modelText, provider: 'openai-compatible', model };
 }
 
-async function callDoubao({ env, prompt, image, regions, timeoutMs, debugTextOnly = false }) {
+async function callDoubao({ env, prompt, image, regions, timeoutMs, daily = false, debugTextOnly = false }) {
   if (!env.DOUBAO_API_KEY) throw publicError('豆包尚未配置：缺少 DOUBAO_API_KEY。', 503);
   const model = env.DOUBAO_MODEL || 'doubao-seed-2-1-pro-260628';
   const url = env.DOUBAO_API_URL || 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
@@ -277,7 +279,7 @@ async function callDoubao({ env, prompt, image, regions, timeoutMs, debugTextOnl
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 2048,
+      max_tokens: daily ? 4096 : 2048,
       // 车表识别是直接提取任务。Doubao Seed 2.1 默认开启深度思考，
       // 会显著增加首字延迟并容易触发 35 秒保护，因此这里明确关闭。
       thinking: { type: 'disabled' },
@@ -291,6 +293,7 @@ async function callDoubao({ env, prompt, image, regions, timeoutMs, debugTextOnl
   try { data = JSON.parse(rawText); } catch {}
 
   if (!r.ok) {
+    if (daily && [400,413,422].includes(r.status)) throw publicError('模型拒绝图片请求', 422);
     const detail = data?.error?.message || data?.message || rawText || `HTTP ${r.status}`;
     if (r.status === 401 || r.status === 403) throw publicError('豆包 API Key 无效或无权调用该模型，本次未计次数。', 502);
     if (r.status === 429) throw publicError('豆包请求过于频繁或额度受限，本次未计次数。', 429);
@@ -299,6 +302,7 @@ async function callDoubao({ env, prompt, image, regions, timeoutMs, debugTextOnl
     throw publicError('豆包接口错误：' + String(detail).slice(0, 350) + '；本次未计次数。', 502);
   }
 
+  if (daily && data?.choices?.[0]?.finish_reason === 'length') throw publicError('识别输出被截断', 422);
   let modelText = data?.choices?.[0]?.message?.content;
   if (Array.isArray(modelText)) modelText = modelText.map(x => typeof x === 'string' ? x : (x?.text || '')).join('');
   if (typeof modelText !== 'string') modelText = data?.output_text || data?.text;

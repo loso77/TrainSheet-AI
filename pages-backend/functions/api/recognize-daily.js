@@ -29,10 +29,12 @@ export async function onRequestPost({request,env}) {
   const dl=num(env.DEVICE_DAILY_LIMIT,30),gl=num(env.GLOBAL_DAILY_LIMIT,50);
   const before=await usageStatus(env.DB,p.sub);
   if(before.device_used>=dl||before.global_used>=gl)throw publicError('今日识别额度已用完',429);
-  async function read(provider){
-    const result=await callModel({env,provider,prompt,regions:pictures,image:body.image,timeoutMs:65000});
+  const start=Date.now();
+  async function read(provider,single=false){
+    const result=await callModel({env,provider,prompt,daily:true,regions:single?undefined:pictures,image:body.image,timeoutMs:single?35000:65000});
     try{
       const sheet=JSON.parse(cleanJsonText(result.text));
+      for(const k of ['marks','extra','out','moves','changes','warnings'])sheet[k]??=[];
       for(const k of ['east','west','returns','marks','extra','out','moves','changes','warnings']){
         if(!Array.isArray(sheet[k])||sheet[k].length>100||sheet[k].some(v=>typeof v!=='string'||v.length>200))throw Error();
       }
@@ -58,14 +60,23 @@ export async function onRequestPost({request,env}) {
       return sheet;
     }catch{throw publicError('未读到完整日检表，请检查照片是否清晰、完整',422)}
   }
-  const [primary,secondary]=await Promise.allSettled(smart?[read('doubao'),read('qwen')]:[read('doubao')]);
-  if(primary.status==='rejected'&&!smart){
-    if(primary.reason?.status===429)throw publicError('豆包限流或额度受限，本次未计次数。请稍后重试，或选择智能识别使用千问备用结果。',429);
-    throw primary.reason;
+  const providers=smart?['doubao','qwen']:['doubao'];
+  const results=await Promise.allSettled(providers.map(name=>read(name)));
+  // Only retry a rejected multi-image or malformed response within the original request.
+  if(pictures && results.every(r=>r.status==='rejected') && Date.now()-start<40000){
+    const index=results.findIndex(r=>r.reason?.status===422);
+    if(index>=0) [results[index]]=await Promise.allSettled([read(providers[index],true)]);
   }
-  if(primary.status==='rejected'&&secondary.status==='rejected'){
-    const limited=primary.reason?.status===429&&secondary.reason?.status===429;
-    throw publicError(limited?'豆包和千问均限流或额度受限，本次未计次数。请稍后重试或手动录入。':'豆包和千问均未返回可用结果，本次未计次数。请检查照片或稍后重试。',limited?429:502);
+  const [primary,secondary]=results;
+  if(results.every(r=>r.status==='rejected')){
+    if(results.every(r=>r.reason?.status===429))
+      throw publicError((smart?'豆包和千问均':'豆包')+'限流或额度受限，本次未计次数。请稍后重试。',429);
+    const details=results.map(({reason},i)=>{
+      const label=i?'千问':'豆包';
+      const cause={429:'限流或额度受限',504:'响应超时',503:'服务暂不可用',422:reason?.publicMessage,502:'接口响应异常'};
+      return label+(cause[reason?.status]||'连接异常');
+    });
+    throw publicError(details.join('，')+'。本次未计次数。',results.length===1?(primary.reason?.status||502):502);
   }
   const fallback=primary.status==='rejected';
   const sheet=fallback?secondary.value:primary.value;
