@@ -176,7 +176,7 @@ function visionContent(prompt, image, regions) {
   return content;
 }
 
-async function callQwen({ env, prompt, image, regions, timeoutMs, daily = false, debugTextOnly = false }) {
+async function callQwen({ env, prompt, image, regions, timeoutMs, daily = false, sheetScan = false, compatible = false, debugTextOnly = false }) {
   if (!env.QWEN_API_KEY) throw publicError('千问尚未配置：缺少 QWEN_API_KEY。', 503);
   const model = env.QWEN_MODEL || 'qwen3.7-plus';
   const url = qwenEndpoint(env.QWEN_API_BASE_URL);
@@ -184,25 +184,35 @@ async function callQwen({ env, prompt, image, regions, timeoutMs, daily = false,
     ? [{ type: 'text', text: '只返回 {"ok":true,"message":"debug"} 这个JSON对象。' }]
     : visionContent(prompt, image, regions);
 
-  const r = await withTimeout(signal => fetch(url, {
+  const {r,rawText} = await withTimeout(async signal => {
+    const r = await fetch(url, {
     method: 'POST',
     signal,
     headers: { Authorization: `Bearer ${env.QWEN_API_KEY}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: daily ? 4096 : 2048,
+      max_tokens: daily || sheetScan ? 4096 : 2048,
       enable_thinking: false,
-      response_format: { type: 'json_object' },
+      response_format: compatible ? undefined : { type: 'json_object' },
       messages: [{ role: 'user', content }]
     })
-  }), timeoutMs);
-
-  const rawText = await r.text();
+    });
+    return {r,rawText:await r.text()};
+  }, timeoutMs);
   let data = {};
   try { data = JSON.parse(rawText); } catch {}
 
   if (!r.ok) {
+    if (sheetScan) {
+      const code=r.status;
+      const cause=code===429?'限流或额度不足':code===401||code===403?'鉴权或模型权限异常':
+        code===404?'模型或接口不存在':code===413?'图片过大':code===400||code===422?'图片或请求参数被拒绝':
+        code>=500?'服务暂不可用':'请求失败';
+      const e=publicError(cause+'（HTTP '+code+'）',code===429?429:502);
+      e.upstream=code;
+      throw e;
+    }
     if (daily && [400,413,422].includes(r.status)) throw publicError('模型拒绝图片请求', 422);
     const detail = data?.error?.message || data?.message || rawText || `HTTP ${r.status}`;
     if (r.status === 401 || r.status === 403) throw publicError('千问 API Key 无效或无权调用该模型，本次未计次数。', 502);
@@ -212,7 +222,7 @@ async function callQwen({ env, prompt, image, regions, timeoutMs, daily = false,
     throw publicError('千问接口错误：' + String(detail).slice(0, 350) + '；本次未计次数。', 502);
   }
 
-  if (daily && data?.choices?.[0]?.finish_reason === 'length') throw publicError('识别输出被截断', 422);
+  if ((daily || sheetScan) && data?.choices?.[0]?.finish_reason === 'length') throw publicError('识别输出被截断', 422);
   let modelText = data?.choices?.[0]?.message?.content;
   if (Array.isArray(modelText)) modelText = modelText.map(x => typeof x === 'string' ? x : (x?.text || '')).join('');
   if (typeof modelText !== 'string') modelText = data?.output_text || data?.text;
@@ -263,7 +273,19 @@ async function callOpenAICompatible({ env, prompt, image, regions, timeoutMs, de
   return { text: modelText, provider: 'openai-compatible', model };
 }
 
-async function callDoubao({ env, prompt, image, regions, timeoutMs, daily = false, debugTextOnly = false }) {
+// Never forward arbitrary provider messages, account identifiers or image data.
+function arkLimit(data) {
+  const raw=String(data?.error?.code || data?.code || '');
+  const code=/^[A-Za-z][A-Za-z0-9_.-]{0,85}$/.test(raw)?raw:'';
+  const reason=code==='SetLimitExceeded'?'已达到模型用量上限，请检查火山方舟用量设置':
+    /TPM/i.test(code)?'每分钟 Token 用量超限':
+    /RPM/i.test(code)?'每分钟请求次数超限':
+    /Concurrent|Concurrency/i.test(code)?'并发请求超限':
+    /Burst|Spike/i.test(code)?'触发突发流量限制':'限流或额度受限';
+  return reason+'（HTTP 429'+(code?' · '+code:'')+'）';
+}
+
+async function callDoubao({ env, prompt, image, regions, timeoutMs, daily = false, sheetScan = false, compatible = false, debugTextOnly = false }) {
   if (!env.DOUBAO_API_KEY) throw publicError('豆包尚未配置：缺少 DOUBAO_API_KEY。', 503);
   const model = env.DOUBAO_MODEL || 'doubao-seed-2-1-pro-260628';
   const url = env.DOUBAO_API_URL || 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
@@ -272,37 +294,52 @@ async function callDoubao({ env, prompt, image, regions, timeoutMs, daily = fals
     ? [{ type: 'text', text: '只返回 {"ok":true,"message":"debug"} 这个JSON对象。' }]
     : visionContent(prompt, image, regions);
 
-  const r = await withTimeout(signal => fetch(url, {
+  const {r,rawText} = await withTimeout(async signal => {
+    const r = await fetch(url, {
     method: 'POST',
     signal,
     headers: { Authorization: `Bearer ${env.DOUBAO_API_KEY}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: daily ? 4096 : 2048,
+      max_tokens: debugTextOnly ? 64 : daily ? 4096 : 2048,
       // 车表识别是直接提取任务。Doubao Seed 2.1 默认开启深度思考，
       // 会显著增加首字延迟并容易触发 35 秒保护，因此这里明确关闭。
       thinking: { type: 'disabled' },
       response_format: { type: 'json_object' },
       messages: [{ role: 'user', content }]
     })
-  }), timeoutMs);
-
-  const rawText = await r.text();
+    });
+    return {r,rawText:await r.text()};
+  }, timeoutMs);
   let data = {};
   try { data = JSON.parse(rawText); } catch {}
 
   if (!r.ok) {
+    if (r.status === 429) {
+      const cause=arkLimit(data);
+      const err=publicError(sheetScan?cause:'豆包'+cause+'，本次未计次数。',429);
+      err.arkLimit=cause;
+      throw err;
+    }
+    if (sheetScan) {
+      const code=r.status;
+      const cause=code===429?'限流或额度不足':code===401||code===403?'鉴权或模型权限异常':
+        code===404?'模型或接口不存在':code===413?'图片过大':code===400||code===422?'图片或请求参数被拒绝':
+        code>=500?'服务暂不可用':'请求失败';
+      const e=publicError(cause+'（HTTP '+code+'）',code===429?429:502);
+      e.upstream=code;
+      throw e;
+    }
     if (daily && [400,413,422].includes(r.status)) throw publicError('模型拒绝图片请求', 422);
     const detail = data?.error?.message || data?.message || rawText || `HTTP ${r.status}`;
     if (r.status === 401 || r.status === 403) throw publicError('豆包 API Key 无效或无权调用该模型，本次未计次数。', 502);
-    if (r.status === 429) throw publicError('豆包请求过于频繁或额度受限，本次未计次数。', 429);
     if (r.status === 503) throw publicError('豆包当前繁忙，本次未计次数，请稍后重试。', 503);
     if (r.status >= 500) throw publicError(`豆包服务暂时不可用（${r.status}），本次未计次数。`, 503);
     throw publicError('豆包接口错误：' + String(detail).slice(0, 350) + '；本次未计次数。', 502);
   }
 
-  if (daily && data?.choices?.[0]?.finish_reason === 'length') throw publicError('识别输出被截断', 422);
+  if ((daily || sheetScan) && data?.choices?.[0]?.finish_reason === 'length') throw publicError('识别输出被截断', 422);
   let modelText = data?.choices?.[0]?.message?.content;
   if (Array.isArray(modelText)) modelText = modelText.map(x => typeof x === 'string' ? x : (x?.text || '')).join('');
   if (typeof modelText !== 'string') modelText = data?.output_text || data?.text;
@@ -452,22 +489,47 @@ export async function onRequestPost({ request, env }) {
 
   const started = Date.now();
   const regions = withHandwriting(body);
-  let result, fallback = false;
-  try {
-    result = await callModel({ env, provider, prompt, image: body.image, regions, timeoutMs });
-  } catch (error) {
-    if (primaryProvider !== 'doubao' || error.status !== 429 || body.mode !== 'smart' || !providerConfigured(env, 'qwen')) throw error;
-    fallback = true;
+  let result, normalizedRows, fallback = false, fallbackReason = '';
+  const scan = async (name, pictures, timeout, compatible=false) => {
+    const response = await callModel({env,provider:name,prompt,image:body.image,regions:pictures,
+      timeoutMs:timeout,sheetScan:true,compatible});
+    let rows;
     try {
-      result = await callModel({ env, provider: 'qwen', prompt: buildPrompt(config, false, true), image: body.image, regions, timeoutMs });
+      rows=parseModelRows(response.text,config);
+    } catch {
+      throw publicError('返回格式不完整',422);
+    }
+    if (!rows.some(row=>/^\d{3}$/.test(row.train_number) &&
+      Number(row.train_number)>=config.train_number.min && Number(row.train_number)<=config.train_number.max))
+      throw publicError('未读到有效车号',422);
+    result=response;
+    normalizedRows=rows;
+  };
+  const describe = e => e?.status===504?'响应超时':e?.publicMessage?.replace(/，本次未计次数。$/,'')||'连接中断';
+  try {
+    await scan(provider,regions,timeoutMs);
+  } catch (error) {
+    if (primaryProvider !== 'doubao') throw error;
+    fallbackReason='豆包'+describe(error);
+    if (body.mode !== 'smart' || !providerConfigured(env,'qwen'))
+      throw publicError(fallbackReason+'。本次未计次数。',error.status||502);
+    fallback=true;
+    // Keep the original crop, removing sample images. Both providers support compact rows.
+    const remaining=()=>Math.min(60000,90000-(Date.now()-started));
+    try {
+      await scan('qwen',undefined,remaining());
     } catch (second) {
-      throw publicError('豆包受限，千问备用识别也未成功。本次未计次数，请稍后重试。', second.status === 429 ? 429 : 502);
+      let failure=second;
+      if ([400,422].includes(second.upstream) && remaining()>=15000) {
+        try {
+          await scan('qwen',undefined,remaining(),true);
+          failure=null;
+        } catch (last) { failure=last; }
+      }
+      if (failure) throw publicError(fallbackReason+'，千问'+describe(failure)+'。本次未计次数。',failure.status===429?429:502);
     }
   }
   const elapsed_ms = Date.now() - started;
-  const normalizedRows = parseModelRows(result.text, config);
-
-  if (!normalizedRows.some(row=>row.train_number)) throw publicError('未读到有效车号，本次未计次数。',502);
   const used = await consumeDaily(env.DB, p.sub, dl, gl);
   const reviewer = alternateProvider(primaryProvider);
   const flagged = normalizedRows.filter(x => x.needs_review).sort((a, b) => reviewPriority(b) - reviewPriority(a));
@@ -497,7 +559,8 @@ export async function onRequestPost({ request, env }) {
     rows: normalizedRows,
     config_used: config,
     fallback,
-    memory_examples_used: body.handwriting_examples?.length || 0,
+    fallback_reason: fallbackReason,
+    memory_examples_used: fallback ? 0 : body.handwriting_examples?.length || 0,
     model_provider: result.provider,
     model_name: result.model,
     elapsed_ms,

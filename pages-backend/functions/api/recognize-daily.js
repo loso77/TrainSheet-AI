@@ -69,14 +69,14 @@ export async function onRequestPost({request,env}) {
   }
   const [primary,secondary]=results;
   if(results.every(r=>r.status==='rejected')){
-    if(results.every(r=>r.reason?.status===429))
+    if(results.every(r=>r.reason?.status===429) && !primary.reason?.arkLimit)
       throw publicError((smart?'豆包和千问均':'豆包')+'限流或额度受限，本次未计次数。请稍后重试。',429);
     const details=results.map(({reason},i)=>{
       const label=i?'千问':'豆包';
       const cause={429:'限流或额度受限',504:'响应超时',503:'服务暂不可用',422:reason?.publicMessage,502:'接口响应异常'};
-      return label+(cause[reason?.status]||'连接异常');
+      return label+(reason?.arkLimit||cause[reason?.status]||'连接异常');
     });
-    throw publicError(details.join('，')+'。本次未计次数。',results.length===1?(primary.reason?.status||502):502);
+    throw publicError(details.join('，')+'。本次未计次数。',results.every(r=>r.reason?.status===429)?429:results.length===1?(primary.reason?.status||502):502);
   }
   const fallback=primary.status==='rejected';
   const sheet=fallback?secondary.value:primary.value;
