@@ -155,15 +155,34 @@ function qwenEndpoint(baseUrl) {
   return `${base}/compatible-mode/v1/chat/completions`;
 }
 
-async function callQwen({ env, prompt, image, timeoutMs, debugTextOnly = false }) {
+export function withHandwriting(body,regions){
+  const examples=body.handwriting_examples??[];
+  if(!Array.isArray(examples)||examples.length>4||examples.some(x=>
+    typeof x?.confirmed_value!=='string'||!/^\d{3}$/.test(x.confirmed_value)||
+    typeof x.image!=='string'||x.image.length>300000||!/^data:image\/jpeg;base64,[a-zA-Z0-9+/]+=*$/.test(x.image)))
+    throw publicError('笔迹样本格式错误',400);
+  const pictures=examples.length?[...(regions||[['本次车辆表',body.image]]),
+    ...examples.map(x=>['历史笔迹样本，人工确认车号为'+x.confirmed_value+'。仅参考数字写法，禁止作为本次车辆、股道或专项标记的依据。',x.image])]:regions;
+  return pictures;
+}
+
+function visionContent(prompt, image, regions) {
+  const content = [{ type: 'text', text: prompt }];
+  for (const [label, url] of regions || [['', image]]) {
+    splitDataUrl(url);
+    if (label) content.push({ type: 'text', text: label });
+    content.push({ type: 'image_url', image_url: { url } });
+  }
+  return content;
+}
+
+async function callQwen({ env, prompt, image, regions, timeoutMs, debugTextOnly = false }) {
   if (!env.QWEN_API_KEY) throw publicError('千问尚未配置：缺少 QWEN_API_KEY。', 503);
   const model = env.QWEN_MODEL || 'qwen3.7-plus';
   const url = qwenEndpoint(env.QWEN_API_BASE_URL);
   const content = debugTextOnly
     ? [{ type: 'text', text: '只返回 {"ok":true,"message":"debug"} 这个JSON对象。' }]
-    : [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: image } }];
-
-  if (!debugTextOnly) splitDataUrl(image);
+    : visionContent(prompt, image, regions);
 
   const r = await withTimeout(signal => fetch(url, {
     method: 'POST',
@@ -200,14 +219,14 @@ async function callQwen({ env, prompt, image, timeoutMs, debugTextOnly = false }
   return { text: modelText, provider: 'qwen', model };
 }
 
-async function callOpenAICompatible({ env, prompt, image, timeoutMs, debugTextOnly = false }) {
+async function callOpenAICompatible({ env, prompt, image, regions, timeoutMs, debugTextOnly = false }) {
   if (!env.OPENAI_API_KEY) throw publicError('缺少 OPENAI_API_KEY。', 500);
   const model = env.OPENAI_MODEL || 'gpt-4.1-mini';
   const url = env.OPENAI_API_URL || 'https://api.openai.com/v1/chat/completions';
 
   const content = debugTextOnly
     ? [{ type: 'text', text: '只返回 {"ok":true,"message":"debug"} 这个JSON对象。' }]
-    : [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: image, detail: 'high' } }];
+    : visionContent(prompt, image, regions).map(item=>item.image_url?{...item,image_url:{...item.image_url,detail:'high'}}:item);
 
   const r = await withTimeout(signal => fetch(url, {
     method: 'POST',
@@ -242,16 +261,14 @@ async function callOpenAICompatible({ env, prompt, image, timeoutMs, debugTextOn
   return { text: modelText, provider: 'openai-compatible', model };
 }
 
-async function callDoubao({ env, prompt, image, timeoutMs, debugTextOnly = false }) {
+async function callDoubao({ env, prompt, image, regions, timeoutMs, debugTextOnly = false }) {
   if (!env.DOUBAO_API_KEY) throw publicError('豆包尚未配置：缺少 DOUBAO_API_KEY。', 503);
   const model = env.DOUBAO_MODEL || 'doubao-seed-2-1-pro-260628';
   const url = env.DOUBAO_API_URL || 'https://ark.cn-beijing.volces.com/api/v3/chat/completions';
 
   const content = debugTextOnly
     ? [{ type: 'text', text: '只返回 {"ok":true,"message":"debug"} 这个JSON对象。' }]
-    : [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: image } }];
-
-  if (!debugTextOnly) splitDataUrl(image);
+    : visionContent(prompt, image, regions);
 
   const r = await withTimeout(signal => fetch(url, {
     method: 'POST',
@@ -367,6 +384,7 @@ async function handleReview({ request, env, principal, body, max }) {
     provider,
     prompt: buildReviewPrompt(config, candidates, memory),
     image: body.image,
+    regions: withHandwriting(body),
     timeoutMs,
     reviewMode: true
   });
@@ -429,7 +447,7 @@ export async function onRequestPost({ request, env }) {
   const timeoutMs = Math.max(15000, Math.min(55000, num(env.MODEL_TIMEOUT_MS, 35000)));
 
   const started = Date.now();
-  const result = await callModel({ env, provider, prompt, image: body.image, timeoutMs });
+  const result = await callModel({ env, provider, prompt, image: body.image, regions: withHandwriting(body), timeoutMs });
   const elapsed_ms = Date.now() - started;
   const normalizedRows = parseModelRows(result.text, config);
 
