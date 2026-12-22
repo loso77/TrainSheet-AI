@@ -447,14 +447,27 @@ export async function onRequestPost({ request, env }) {
   const timeoutMs = Math.max(15000, Math.min(55000, num(env.MODEL_TIMEOUT_MS, 35000)));
 
   const started = Date.now();
-  const result = await callModel({ env, provider, prompt, image: body.image, regions: withHandwriting(body), timeoutMs });
+  const regions = withHandwriting(body);
+  let result, fallback = false;
+  try {
+    result = await callModel({ env, provider, prompt, image: body.image, regions, timeoutMs });
+  } catch (error) {
+    if (primaryProvider !== 'doubao' || error.status !== 429 || body.mode !== 'smart' || !providerConfigured(env, 'qwen')) throw error;
+    fallback = true;
+    try {
+      result = await callModel({ env, provider: 'qwen', prompt: buildPrompt(config, false, true), image: body.image, regions, timeoutMs });
+    } catch (second) {
+      throw publicError('豆包受限，千问备用识别也未成功。本次未计次数，请稍后重试。', second.status === 429 ? 429 : 502);
+    }
+  }
   const elapsed_ms = Date.now() - started;
   const normalizedRows = parseModelRows(result.text, config);
 
+  if (!normalizedRows.some(row=>row.train_number)) throw publicError('未读到有效车号，本次未计次数。',502);
   const used = await consumeDaily(env.DB, p.sub, dl, gl);
   const reviewer = alternateProvider(primaryProvider);
   const flagged = normalizedRows.filter(x => x.needs_review).sort((a, b) => reviewPriority(b) - reviewPriority(a));
-  const reviewRows = providerConfigured(env, reviewer) ? flagged.slice(0, 9) : [];
+  const reviewRows = !fallback && providerConfigured(env, reviewer) ? flagged.slice(0, 9) : [];
   let review = null;
   if (reviewRows.length) {
     const tableNos = reviewRows.map(x => x.table_no);
@@ -479,7 +492,8 @@ export async function onRequestPost({ request, env }) {
   return json({
     rows: normalizedRows,
     config_used: config,
-    memory_examples_used: 0,
+    fallback,
+    memory_examples_used: body.handwriting_examples?.length || 0,
     model_provider: result.provider,
     model_name: result.model,
     elapsed_ms,
